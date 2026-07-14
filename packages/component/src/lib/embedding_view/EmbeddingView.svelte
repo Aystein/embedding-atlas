@@ -75,7 +75,7 @@
   pixelRatio={pixelRatio ?? 2}
   theme={theme}
   config={config}
-  data={{ x: data.x, y: data.y, category: data.category ?? null }}
+  data={{ x: data.x, y: data.y, category: data.category ?? null, color: data.color ?? null }}
   totalCount={derivedProperties.count}
   maxDensity={derivedProperties.maxDensity}
   categoryCount={derivedProperties.categoryCount}

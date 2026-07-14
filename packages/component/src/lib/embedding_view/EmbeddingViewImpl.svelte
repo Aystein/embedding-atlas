@@ -5,6 +5,7 @@
       x: Float32Array<ArrayBuffer>;
       y: Float32Array<ArrayBuffer>;
       category: Uint8Array<ArrayBuffer> | null;
+      color: Float32Array<ArrayBuffer> | null;
     };
     categoryCount: number;
     categoryColors: string[] | null;
@@ -49,6 +50,7 @@
     pixelHeight: number,
     pixelRatio: number,
     userPointSize: number | null,
+    userPointOpacity: number | null,
   ) {
     // Convert max density to per unit point (aka., CSS px unit).
     let viewDimension = Math.max(pixelWidth, pixelHeight) / pixelRatio;
@@ -82,7 +84,7 @@
       densityAlpha,
       contoursAlpha: densityAlpha,
       pointSize,
-      pointAlpha: 0.7,
+      pointAlpha: userPointOpacity ?? 0.7,
       pointsAlpha: pointsAlpha,
       densityBandwidth: 20,
     };
@@ -131,7 +133,7 @@
   type Selection = $$Generic<SelectionBase>;
 
   let {
-    data = { x: new Float32Array(), y: new Float32Array(), category: null },
+    data = { x: new Float32Array(), y: new Float32Array(), category: null, color: null },
     categoryCount = 1,
     categoryColors = null,
     width = 800,
@@ -223,6 +225,7 @@
 
   let minimumDensity = $derived(config?.minimumDensity ?? 1 / 16);
   let userPointSize = $derived(config?.pointSize ?? null);
+  let userPointOpacity = $derived(config?.pointOpacity ?? null);
   let mode = $derived(config?.mode ?? "points");
   let autoLabelEnabled = $derived(config?.autoLabelEnabled);
   let downsampleMaxPoints = $derived(config?.downsampleMaxPoints ?? 4000000);
@@ -237,6 +240,7 @@
       pixelHeight,
       pixelRatio,
       userPointSize,
+      userPointOpacity,
     ),
   );
 
@@ -262,6 +266,7 @@
       x: data.x,
       y: data.y,
       category: data.category,
+      color: data.color ?? null,
       categoryCount,
       categoryColors: resolvedCategoryColors,
       downsampleMaxPoints,

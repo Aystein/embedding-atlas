@@ -16,11 +16,16 @@ import { Viewport } from "../viewport_utils.js";
 import { makeModuleUniforms, type ModuleUniforms } from "./uniforms.js";
 import { gpuBuffer, gpuBufferData, gpuTexture } from "./utils.js";
 
-import { makeAccumulateCommand } from "./accumulate.js";
+import { makeAccumulateCommand, makeAccumulateContinuousCommand } from "./accumulate.js";
 import { makeBindGroups } from "./bind_groups.js";
 import { makeDownsampleCommand, makeDownsampleResources, type DownsampleConfig } from "./downsample.js";
-import { makeDrawDensityMapCommand } from "./draw_density_map.js";
-import { makeDrawPointsCommand, makeDrawPointsDownsampledCommand } from "./draw_points.js";
+import { makeDrawDensityMapCommand, makeDrawDensityMapContinuousCommand } from "./draw_density_map.js";
+import {
+  makeDrawPointsCommand,
+  makeDrawPointsContinuousCommand,
+  makeDrawPointsContinuousDownsampledCommand,
+  makeDrawPointsDownsampledCommand,
+} from "./draw_points.js";
 import { makeGammaCorrectionCommand } from "./gamma_correction.js";
 import { makeGaussianBlurCommand } from "./gaussian_blur.js";
 import { kdeConfig } from "./kde_config.js";
@@ -52,6 +57,7 @@ export class EmbeddingRendererWebGPU implements EmbeddingRenderer {
 
       categoryCount: 1,
       categoryColors: null,
+      color: null,
 
       viewportX: 0,
       viewportY: 0,
@@ -87,6 +93,7 @@ export class EmbeddingRendererWebGPU implements EmbeddingRenderer {
       categoryData: df.value(this.props.category),
       categoryCount: df.value(this.props.categoryCount),
       categoryColors: df.value(this.props.categoryColors),
+      colorData: df.value(this.props.color),
       matrix: df.value(matrix3_identity()),
       width: df.value(width),
       height: df.value(height),
@@ -131,7 +138,13 @@ export class EmbeddingRendererWebGPU implements EmbeddingRenderer {
     this.renderInputs.yData.value = this.props.y;
     this.renderInputs.categoryData.value = this.props.category;
     this.renderInputs.categoryColors.value = this.props.categoryColors;
-    if (this.props.category != null) {
+    this.renderInputs.colorData.value = this.props.color;
+    if (this.props.color != null) {
+      // Continuous color mode always uses exactly 4 density slices (density, r, g, b),
+      // regardless of the (unused) categoryCount prop. See makeAuxiliaryResources/
+      // makeGaussianBlurCommand, which size buffers and dispatches from this value.
+      this.renderInputs.categoryCount.value = 4;
+    } else if (this.props.category != null) {
       this.renderInputs.categoryCount.value = this.props.categoryCount;
     } else {
       this.renderInputs.categoryCount.value = 1;
@@ -194,6 +207,7 @@ export interface RenderInputs {
   categoryData: ValueNode<Uint8Array<ArrayBuffer> | null>;
   categoryCount: ValueNode<number>;
   categoryColors: ValueNode<string[] | null>;
+  colorData: ValueNode<Float32Array<ArrayBuffer> | null>;
   pointSize: ValueNode<number>;
   densityBandwidth: ValueNode<number>;
   matrix: ValueNode<Matrix3>;
@@ -207,6 +221,7 @@ export interface DataBuffers {
   x: Node<GPUBuffer>;
   y: Node<GPUBuffer>;
   category: Node<GPUBuffer | null>;
+  color: Node<GPUBuffer | null>;
   count: Node<number>;
 }
 
@@ -224,6 +239,7 @@ function makeDataBuffers(df: Dataflow, device: Node<GPUDevice>, inputs: RenderIn
   const count = df.derive([inputs.xData], (d: ArrayLike<number>) => d.length);
   const xyDataSize = df.derive([count], (c) => c * 4);
   const categoryDataSize = count;
+  const colorDataSize = df.derive([count], (c) => c * 16); // 4 floats (rgba) * 4 bytes
   const xBuffer = df.statefulDerive(
     [device, df.statefulDerive([device, xyDataSize, usage], gpuBuffer), inputs.xData],
     gpuBufferData,
@@ -236,7 +252,11 @@ function makeDataBuffers(df: Dataflow, device: Node<GPUDevice>, inputs: RenderIn
     [device, df.statefulDerive([device, categoryDataSize, usage], gpuBuffer), inputs.categoryData],
     gpuBufferData,
   );
-  return { x: xBuffer, y: yBuffer, category: categoryBuffer, count: count };
+  const colorBuffer = df.statefulDerive(
+    [device, df.statefulDerive([device, colorDataSize, usage], gpuBuffer), inputs.colorData],
+    gpuBufferData,
+  );
+  return { x: xBuffer, y: yBuffer, category: categoryBuffer, color: colorBuffer, count: count };
 }
 
 export function makeAuxiliaryResources(
@@ -314,7 +334,23 @@ function makeRenderCommand(
   let downsampleResources = makeDownsampleResources(df, device, dataBuffers.count, inputs.downsampleMaxPoints);
 
   let accumulate = makeAccumulateCommand(df, device, module, bindGroups, dataBuffers, auxiliaryResources);
+  let accumulateContinuous = makeAccumulateContinuousCommand(
+    df,
+    device,
+    module,
+    bindGroups,
+    dataBuffers,
+    auxiliaryResources,
+  );
   let drawPoints = makeDrawPointsCommand(df, device, module, bindGroups, dataBuffers, auxiliaryResources);
+  let drawPointsContinuous = makeDrawPointsContinuousCommand(
+    df,
+    device,
+    module,
+    bindGroups,
+    dataBuffers,
+    auxiliaryResources,
+  );
   let drawPointsDownsampled = makeDrawPointsDownsampledCommand(
     df,
     device,
@@ -323,7 +359,16 @@ function makeRenderCommand(
     downsampleResources,
     auxiliaryResources,
   );
+  let drawPointsContinuousDownsampled = makeDrawPointsContinuousDownsampledCommand(
+    df,
+    device,
+    module,
+    bindGroups,
+    downsampleResources,
+    auxiliaryResources,
+  );
   let drawDensityMap = makeDrawDensityMapCommand(df, device, module, bindGroups, auxiliaryResources);
+  let drawDensityMapContinuous = makeDrawDensityMapContinuousCommand(df, device, module, bindGroups, auxiliaryResources);
   let gammaCorrection = makeGammaCorrectionCommand(df, device, module, format, bindGroups);
   let gaussianBlur = makeGaussianBlurCommand(df, device, module, bindGroups, fbWidth, fbHeight, inputs.categoryCount);
 
@@ -368,11 +413,15 @@ function makeRenderCommand(
       inputs.matrix,
       categoryColors,
       drawPoints,
+      drawPointsContinuous,
       drawPointsDownsampled,
+      drawPointsContinuousDownsampled,
       gammaCorrection,
       accumulate,
+      accumulateContinuous,
       gaussianBlur,
       drawDensityMap,
+      drawDensityMapContinuous,
       downsample,
       kde_coeffs,
     ],
@@ -387,15 +436,20 @@ function makeRenderCommand(
       positionMatrix: Matrix3,
       categoryColors,
       drawPoints,
+      drawPointsContinuous,
       drawPointsDownsampled,
+      drawPointsContinuousDownsampled,
       gammaCorrection,
       accumulate,
+      accumulateContinuous,
       gaussianBlur,
       drawDensityMap,
+      drawDensityMapContinuous,
       downsample,
       kde_coeffs,
     ) =>
       (props, textureView) => {
+        const isContinuousColor = props.color != null;
         let backgroundColor: Vector4 = props.colorScheme == "light" ? [1, 1, 1, 1] : [0, 0, 0, 1];
         let scalerX = props.width / fbWidth;
         let scalerY = props.height / fbHeight;
@@ -403,7 +457,8 @@ function makeRenderCommand(
         let matrix = matrix3_matrix_mul_matrix(safeMarginAdjustmentMatrix, positionMatrix);
         updateUniforms({
           count: count,
-          category_count: props.categoryCount,
+          // Continuous color mode always uses 4 density slices (density, r, g, b); see setProps.
+          category_count: isContinuousColor ? 4 : props.categoryCount,
           framebuffer_width: fbWidth,
           framebuffer_height: fbHeight,
           density_width: densityWidth,
@@ -436,9 +491,12 @@ function makeRenderCommand(
             : maxPoints;
         const useDownsampling = effectiveMaxPoints !== null && count > effectiveMaxPoints;
 
+        const doAccumulate = isContinuousColor ? accumulateContinuous : accumulate;
+        const doDrawDensityMap = isContinuousColor ? drawDensityMapContinuous : drawDensityMap;
+
         if (useDownsampling) {
           // First, compute density for all points (needed for density-based sampling)
-          accumulate(encoder);
+          doAccumulate(encoder);
           gaussianBlur(encoder);
 
           // Run downsampling pipeline with fixed seed for deterministic sampling
@@ -454,23 +512,31 @@ function makeRenderCommand(
           downsample(encoder, downsampleConfig);
 
           // Draw downsampled points
-          drawPointsDownsampled(encoder, count);
+          if (isContinuousColor) {
+            drawPointsContinuousDownsampled(encoder, count);
+          } else {
+            drawPointsDownsampled(encoder, count);
+          }
 
           // If in density mode, also draw density overlay (using all points, already computed)
           if (props.mode == "density") {
             if (props.densityAlpha > 0 || props.contoursAlpha > 0) {
-              drawDensityMap(encoder);
+              doDrawDensityMap(encoder);
             }
           }
         } else {
           // No downsampling needed - use original path
-          drawPoints(encoder);
+          if (isContinuousColor) {
+            drawPointsContinuous(encoder);
+          } else {
+            drawPoints(encoder);
+          }
 
           if (props.mode == "density") {
             if (props.densityAlpha > 0 || props.contoursAlpha > 0) {
-              accumulate(encoder);
+              doAccumulate(encoder);
               gaussianBlur(encoder);
-              drawDensityMap(encoder);
+              doDrawDensityMap(encoder);
             }
           }
         }

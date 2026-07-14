@@ -18,11 +18,18 @@ export interface EmbeddingViewProps {
     y: Float32Array<ArrayBuffer>;
     /** An array of category indices, must be a `Uint8Array`. */
     category?: Uint8Array<ArrayBuffer> | null;
+    /** An array of arbitrary per-point RGBA colors (4 floats per point, values in 0-1),
+     *  interleaved as `[r,g,b,a,r,g,b,a,...]`, must be a `Float32Array`.
+     *  When set, this takes over point coloring entirely (both `category` and
+     *  `categoryColors` are ignored), letting you color by a numeric attribute (via your
+     *  own colormap) or any other arbitrary scheme instead of a fixed category palette. */
+    color?: Float32Array<ArrayBuffer> | null;
   };
 
   /** The colors for the categories.
    *  Category `i` will use the `i`-th color from this list.
-   *  If not specified, default colors will be used. */
+   *  If not specified, default colors will be used.
+   *  Ignored when `data.color` is set. */
   categoryColors?: string[] | null;
 
   /** Labels to display on the embedding view.

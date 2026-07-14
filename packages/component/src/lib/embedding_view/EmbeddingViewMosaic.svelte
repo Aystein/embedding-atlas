@@ -491,7 +491,7 @@
   pixelRatio={pixelRatio ?? 2}
   theme={theme}
   config={config}
-  data={{ x: xData, y: yData, category: categoryData }}
+  data={{ x: xData, y: yData, category: categoryData, color: null }}
   totalCount={totalCount}
   maxDensity={maxDensity}
   categoryCount={categoryCount}

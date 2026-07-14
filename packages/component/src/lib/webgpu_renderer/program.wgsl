@@ -48,6 +48,7 @@ struct FragmentOutput {
 @group(1) @binding(0) var<storage, read> x_buffer: array<f32>;
 @group(1) @binding(1) var<storage, read> y_buffer: array<f32>;
 @group(1) @binding(2) var<storage, read> category_buffer: array<u32>;
+@group(1) @binding(3) var<storage, read> color_buffer: array<vec4<f32>>;
 
 @group(2) @binding(0) var<storage, read_write> count_buffer: array<atomic<u32>>;
 @group(2) @binding(1) var<storage, read_write> blur_buffer: array<f16>;
@@ -247,6 +248,137 @@ fn draw_density_map_fs(in: DrawDensityMapVertexOutput) -> FragmentOutput {
       sum_color += color;
       sum_log1malpha += log(1 - color.a);
     }
+  }
+
+  var out: FragmentOutput;
+  out.color = sum_color;
+  out.log1malpha = sum_log1malpha;
+  return out;
+}
+
+// =====================================================
+// Continuous Color Mode (arbitrary per-point RGBA)
+// =====================================================
+//
+// These are sibling entry points to the discrete-category ones above: they read
+// per-point color directly from `color_buffer` instead of indexing `category_colors`
+// by category. The categorical entry points above are unmodified.
+//
+// For density mode, this reuses the exact same accumulate/blur infrastructure by
+// always using 4 density slices: slice 0 = point weight (density), slices 1-3 =
+// weight * (r, g, b). Since the Gaussian blur is linear, blurring the weighted color
+// sums and the weight separately and dividing afterwards yields the correct
+// density-weighted mean color per pixel. The renderer forces `category_count = 4`
+// whenever continuous color mode is active, so `increment_count`/`get_density(_raw)`
+// (which bounds-check against `uniforms.category_count`) work unchanged for slices 0-3.
+
+@vertex
+fn points_continuous_vs(
+  @builtin(instance_index) index: u32,
+  @builtin(vertex_index) part: u32,
+) -> PointsVertexOutput {
+  let framebuffer_size = vec2(f32(uniforms.framebuffer_width), f32(uniforms.framebuffer_height));
+  let alpha = uniforms.point_alpha * uniforms.points_alpha;
+  let dp = vec2<f32>(f32(part % 2), f32(part / 2)) * 2.0 - 1.0;
+  let position = vec3(x_buffer[index], y_buffer[index], 1.0);
+  let pos = uniforms.matrix * position;
+
+  var out: PointsVertexOutput;
+  out.position = vec4<f32>(pos.xy + dp * uniforms.point_size / framebuffer_size * 2.0, 0.0, 1.0);
+  out.dp = vec3(dp, uniforms.point_size);
+  out.color = color_buffer[index] * alpha;
+  return out;
+}
+
+@vertex
+fn points_continuous_downsampled_vs(
+  @builtin(instance_index) instance: u32,
+  @builtin(vertex_index) part: u32,
+) -> PointsVertexOutput {
+  var out: PointsVertexOutput;
+
+  let point_data = point_data_read[instance];
+  if (point_data < 0.0) {
+    out.position = vec4<f32>(-1000, -1000, 0.0, 1.0);
+    return out;
+  }
+
+  let framebuffer_size = vec2(f32(uniforms.framebuffer_width), f32(uniforms.framebuffer_height));
+  let alpha = uniforms.point_alpha * uniforms.points_alpha;
+  let dp = vec2<f32>(f32(part % 2), f32(part / 2)) * 2.0 - 1.0;
+  let position = vec3(x_buffer[instance], y_buffer[instance], 1.0);
+  let pos = uniforms.matrix * position;
+  out.position = vec4<f32>(pos.xy + dp * uniforms.point_size / framebuffer_size * 2.0, 0.0, 1.0);
+  out.dp = vec3(dp, uniforms.point_size);
+  out.color = color_buffer[instance] * alpha;
+  return out;
+}
+
+fn increment_count_rgba(x: i32, y: i32, color: vec4<f32>, weight: u32) {
+  increment_count(x, y, 0u, weight);
+  increment_count(x, y, 1u, u32(f32(weight) * color.r));
+  increment_count(x, y, 2u, u32(f32(weight) * color.g));
+  increment_count(x, y, 3u, u32(f32(weight) * color.b));
+}
+
+@compute @workgroup_size(64, 1)
+fn accumulate_continuous(@builtin(global_invocation_id) id: vec3<u32>) {
+  let width = uniforms.density_width;
+  let height = uniforms.density_height;
+  let index = id.y * 4096 + id.x; // 4096 = 64 * 64
+  if (index >= uniforms.count) { return; }
+  let position = vec3(x_buffer[index], y_buffer[index], 1.0);
+  let color = color_buffer[index];
+  let pos = uniforms.matrix * position;
+  let x = (pos.x + 1.0) / 2.0 * f32(width) - 0.5;
+  let y = (pos.y + 1.0) / 2.0 * f32(height) - 0.5;
+  let ix = i32(x);
+  let iy = i32(y);
+  let tx = x - f32(ix);
+  let ty = y - f32(iy);
+  let w1: u32 = u32((1 - tx) * (1 - ty) * f32(ACCUMULATE_UNIT));
+  let w2: u32 = u32(tx * (1 - ty) * f32(ACCUMULATE_UNIT));
+  let w3: u32 = u32((1 - tx) * ty * f32(ACCUMULATE_UNIT));
+  let w123 = w1 + w2 + w3;
+  var w4: u32 = select(0, ACCUMULATE_UNIT - w123, w123 < ACCUMULATE_UNIT);
+  increment_count_rgba(ix, iy, color, w1);
+  increment_count_rgba(ix + 1, iy, color, w2);
+  increment_count_rgba(ix, iy + 1, color, w3);
+  increment_count_rgba(ix + 1, iy + 1, color, w4);
+}
+
+@fragment
+fn draw_density_map_continuous_fs(in: DrawDensityMapVertexOutput) -> FragmentOutput {
+  let px = in.texture_coord.x;
+  let py = in.texture_coord.y;
+  let quantization_step: f32 = uniforms.quantization_step;
+
+  let density = get_density(px, py, 0u);
+  let wr = get_density(px, py, 1u);
+  let wg = get_density(px, py, 2u);
+  let wb = get_density(px, py, 3u);
+
+  var rgb = vec3(0.0);
+  if (density > 0.0001) {
+    rgb = vec3(wr, wg, wb) / density;
+  }
+
+  var alpha = min(1.0, floor(density / quantization_step) * quantization_step);
+  alpha *= uniforms.density_alpha;
+
+  var sum_color = vec4(rgb, 1.0) * alpha;
+  var sum_log1malpha = log(1 - sum_color.a);
+
+  if (uniforms.contours_alpha > 0.0) {
+    // Generic isoline on total density (a single pass, unlike the per-category
+    // contour loop in `draw_density_map_fs`), tinted with the inverse background
+    // color so it reads as an outline regardless of the underlying point colors.
+    let sobel = get_density_quantized_sobel(px, py, 0u);
+    let contour_alpha = clamp(length(sobel) * 0.2, 0.0, 1.0) * uniforms.contours_alpha;
+    let line_rgb = vec3(1.0) - uniforms.background_color.rgb;
+    let contour_color = vec4(line_rgb, 1.0) * contour_alpha;
+    sum_color += contour_color;
+    sum_log1malpha += log(1 - contour_color.a);
   }
 
   var out: FragmentOutput;

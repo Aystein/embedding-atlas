@@ -15,6 +15,12 @@ export interface EmbeddingRendererProps {
   categoryCount: number;
   categoryColors: string[] | null;
 
+  /** Optional per-point RGBA color (4 floats per point, values in 0-1), interleaved as [r,g,b,a,r,g,b,a,...].
+   *  When set, this takes over coloring entirely: points are colored directly from this array (bypassing
+   *  `category`/`categoryColors`), and density mode renders a density-weighted average color instead of
+   *  per-category compositing. Contours (if enabled) are drawn as a single generic isoline on total density. */
+  color: Float32Array<ArrayBuffer> | null;
+
   viewportX: number;
   viewportY: number;
   viewportScale: number;

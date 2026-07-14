@@ -4,12 +4,18 @@ import type { Dataflow, Node } from "../dataflow.js";
 import type { BindGroups } from "./bind_groups.js";
 import type { AuxiliaryResources } from "./renderer.js";
 
-export function makeDrawDensityMapCommand(
+/** Shared implementation behind {@link makeDrawDensityMapCommand} and
+ *  {@link makeDrawDensityMapContinuousCommand}: the two differ only in the fragment
+ *  shader entry point (per-category compositing vs. density-weighted mean color). The
+ *  vertex shader (`draw_density_map_vs`, a plain fullscreen quad with no category/color
+ *  dependency), pipeline layout, and render pass are shared. */
+function makeDrawDensityMapCommandImpl(
   df: Dataflow,
   device: Node<GPUDevice>,
   module: Node<GPUShaderModule>,
   bindGroups: BindGroups,
   auxiliaryResources: AuxiliaryResources,
+  fragmentEntryPoint: string,
 ): Node<(encoder: GPUCommandEncoder) => void> {
   const pipeline = df.derive([device, module, bindGroups.layouts], (device, module, layouts) =>
     device.createRenderPipeline({
@@ -18,7 +24,7 @@ export function makeDrawDensityMapCommand(
       }),
       vertex: { entryPoint: "draw_density_map_vs", module: module },
       fragment: {
-        entryPoint: "draw_density_map_fs",
+        entryPoint: fragmentEntryPoint,
         module: module,
         targets: [
           {
@@ -58,5 +64,35 @@ export function makeDrawDensityMapCommand(
       pass.draw(4);
       pass.end();
     },
+  );
+}
+
+export function makeDrawDensityMapCommand(
+  df: Dataflow,
+  device: Node<GPUDevice>,
+  module: Node<GPUShaderModule>,
+  bindGroups: BindGroups,
+  auxiliaryResources: AuxiliaryResources,
+): Node<(encoder: GPUCommandEncoder) => void> {
+  return makeDrawDensityMapCommandImpl(df, device, module, bindGroups, auxiliaryResources, "draw_density_map_fs");
+}
+
+/** Continuous-color counterpart of {@link makeDrawDensityMapCommand}: composites the
+ *  density-weighted mean color (`draw_density_map_continuous_fs`) instead of per-category
+ *  colors. */
+export function makeDrawDensityMapContinuousCommand(
+  df: Dataflow,
+  device: Node<GPUDevice>,
+  module: Node<GPUShaderModule>,
+  bindGroups: BindGroups,
+  auxiliaryResources: AuxiliaryResources,
+): Node<(encoder: GPUCommandEncoder) => void> {
+  return makeDrawDensityMapCommandImpl(
+    df,
+    device,
+    module,
+    bindGroups,
+    auxiliaryResources,
+    "draw_density_map_continuous_fs",
   );
 }

@@ -13,14 +13,14 @@ import type { DensityMap, EmbeddingRenderer, EmbeddingRendererProps, RenderMode 
 import type { ViewportState } from "../utils.js";
 import { Viewport } from "../viewport_utils.js";
 import { discBlurCommand } from "./disc_blur.js";
-import { fillCountBufferCommand } from "./fill_count_buffer.js";
+import { fillCountBufferCommand, fillCountBufferContinuousCommand } from "./fill_count_buffer.js";
 import { gammaCorrectionCommand } from "./gamma_correction.js";
 import { gaussianBlurCommand, gaussianBlurPixelRadius } from "./gaussian_blur.js";
 import { gaussianBlurR20Command, gaussianBlurR20PixelRadius } from "./gaussian_blur_2.js";
 import { paintContoursCommand } from "./paint_contours.js";
-import { paintDensityMapCommand } from "./paint_density_map.js";
-import { paintDiscretePointsCommand } from "./paint_discrete_points.js";
-import { paintPointsCommand } from "./paint_points.js";
+import { paintDensityMapCommand, paintDensityMapContinuousCommand } from "./paint_density_map.js";
+import { paintContinuousPointsCommand, paintDiscretePointsCommand } from "./paint_discrete_points.js";
+import { paintContinuousPointsCommand as paintContinuousPointsOverlayCommand, paintPointsCommand } from "./paint_points.js";
 import { webglBuffer, webglFramebuffer } from "./utils.js";
 
 export class EmbeddingRendererWebGL2 implements EmbeddingRenderer {
@@ -43,6 +43,7 @@ export class EmbeddingRendererWebGL2 implements EmbeddingRenderer {
 
       categoryCount: 1,
       categoryColors: null,
+      color: null,
 
       viewportX: 0,
       viewportY: 0,
@@ -79,6 +80,7 @@ export class EmbeddingRendererWebGL2 implements EmbeddingRenderer {
       yData: df.value(this.props.y),
       categoryData: df.value(this.props.category),
       categoryCount: df.value(this.props.categoryCount),
+      colorData: df.value(this.props.color),
       matrix: df.value(matrix3_identity()),
       width: df.value(width),
       height: df.value(height),
@@ -111,7 +113,12 @@ export class EmbeddingRendererWebGL2 implements EmbeddingRenderer {
     this.renderInputs.xData.value = this.props.x;
     this.renderInputs.yData.value = this.props.y;
     this.renderInputs.categoryData.value = this.props.category;
-    if (this.props.category != null) {
+    this.renderInputs.colorData.value = this.props.color;
+    if (this.props.color != null) {
+      // Continuous color mode always uses 4 density channels (density, r, g, b),
+      // regardless of the (unused) categoryCount prop.
+      this.renderInputs.categoryCount.value = 4;
+    } else if (this.props.category != null) {
       this.renderInputs.categoryCount.value = this.props.categoryCount;
     } else {
       this.renderInputs.categoryCount.value = 1;
@@ -163,6 +170,7 @@ interface RenderInputs {
   yData: ValueNode<number[] | Float32Array>;
   categoryData: ValueNode<number[] | Uint8Array | null>;
   categoryCount: ValueNode<number>;
+  colorData: ValueNode<number[] | Float32Array | null>;
   pointSize: ValueNode<number>;
   densityBandwidth: ValueNode<number>;
   matrix: ValueNode<Matrix3>;
@@ -176,6 +184,7 @@ interface DataBuffers {
   x: Node<WebGLBuffer>;
   y: Node<WebGLBuffer>;
   category: Node<WebGLBuffer | null>;
+  color: Node<WebGLBuffer | null>;
   count: Node<number>;
 }
 
@@ -187,8 +196,13 @@ function dataBuffers(df: Dataflow, gl: Node<WebGL2RenderingContext>, inputs: Ren
     (df) => df.statefulDerive([gl, df.assertNotNull(inputs.categoryData), "u8"], webglBuffer),
     (df) => df.value(null),
   );
+  const colorBuffer = df.if(
+    df.derive([inputs.colorData], (x) => x != null),
+    (df) => df.statefulDerive([gl, df.assertNotNull(inputs.colorData), "f32"], webglBuffer),
+    (df) => df.value(null),
+  );
   const count = df.derive([inputs.xData], (d: ArrayLike<number>) => d.length);
-  return { x: xBuffer, y: yBuffer, category: categoryBuffer, count: count };
+  return { x: xBuffer, y: yBuffer, category: categoryBuffer, color: colorBuffer, count: count };
 }
 
 function renderCommand(
@@ -210,11 +224,18 @@ function pointsRenderCommand(
   buffers: DataBuffers,
 ): Node<(props: EmbeddingRendererProps) => void> {
   const hasCategory = df.derive([inputs.categoryCount], (x: number) => x > 1);
+  const hasContinuousColor = df.derive([inputs.colorData], (x) => x != null);
   const linearFB = df.statefulDerive([gl, inputs.width, inputs.height, 4, "f32"], webglFramebuffer);
   let paintDiscretePoints = df.if(
-    hasCategory,
-    (df) => paintDiscretePointsCommand(df, gl, buffers.x, buffers.y, df.assertNotNull(buffers.category), buffers.count),
-    (df) => paintDiscretePointsCommand(df, gl, buffers.x, buffers.y, null, buffers.count),
+    hasContinuousColor,
+    (df) => paintContinuousPointsCommand(df, gl, buffers.x, buffers.y, df.assertNotNull(buffers.color), buffers.count),
+    (df) =>
+      df.if(
+        hasCategory,
+        (df) =>
+          paintDiscretePointsCommand(df, gl, buffers.x, buffers.y, df.assertNotNull(buffers.category), buffers.count),
+        (df) => paintDiscretePointsCommand(df, gl, buffers.x, buffers.y, null, buffers.count),
+      ),
   );
   let gammaCorrection = gammaCorrectionCommand(df, gl);
   return df.derive(
@@ -230,16 +251,18 @@ function pointsRenderCommand(
     ) =>
       (props) => {
         let colorMatrix: number[] = [];
-        let categoryColors = props.categoryColors ?? defaultCategoryColors(props.categoryCount);
-        for (let i = 0; i < categoryCount; i++) {
-          if (i < categoryColors.length) {
-            let { r, g, b } = parseColorNormalizedRgb(categoryColors[i]);
-            r = Math.pow(r, props.gamma);
-            g = Math.pow(g, props.gamma);
-            b = Math.pow(b, props.gamma);
-            colorMatrix = colorMatrix.concat([r, g, b, 1]);
-          } else {
-            colorMatrix = colorMatrix.concat([0.5, 0.5, 0.5, 1]);
+        if (props.color == null) {
+          let categoryColors = props.categoryColors ?? defaultCategoryColors(props.categoryCount);
+          for (let i = 0; i < categoryCount; i++) {
+            if (i < categoryColors.length) {
+              let { r, g, b } = parseColorNormalizedRgb(categoryColors[i]);
+              r = Math.pow(r, props.gamma);
+              g = Math.pow(g, props.gamma);
+              b = Math.pow(b, props.gamma);
+              colorMatrix = colorMatrix.concat([r, g, b, 1]);
+            } else {
+              colorMatrix = colorMatrix.concat([0.5, 0.5, 0.5, 1]);
+            }
           }
         }
 
@@ -271,19 +294,34 @@ function densityRenderCommand(
   let fbWidth = df.derive([inputs.width, safeMargin], (x: number, safeMargin: number) => x + safeMargin * 2);
   let fbHeight = df.derive([inputs.height, safeMargin], (x: number, safeMargin: number) => x + safeMargin * 2);
   const hasCategory = df.derive([inputs.categoryCount], (x: number) => x > 1);
+  const hasContinuousColor = df.derive([inputs.colorData], (x) => x != null);
   const countFB = df.statefulDerive([gl, fbWidth, fbHeight, 4, "f32"], webglFramebuffer);
   const linearFB = df.statefulDerive([gl, fbWidth, fbHeight, 4, "f32"], webglFramebuffer);
   const tempFB1 = df.statefulDerive([gl, fbWidth, fbHeight, 4, "f32"], webglFramebuffer);
   const tempFB2 = df.statefulDerive([gl, fbWidth, fbHeight, 4, "f32"], webglFramebuffer);
   let fillCountBuffer = df.if(
-    hasCategory,
-    (df) => fillCountBufferCommand(df, gl, buffers.x, buffers.y, df.assertNotNull(buffers.category), buffers.count),
-    (df) => fillCountBufferCommand(df, gl, buffers.x, buffers.y, null, buffers.count),
+    hasContinuousColor,
+    (df) => fillCountBufferContinuousCommand(df, gl, buffers.x, buffers.y, df.assertNotNull(buffers.color), buffers.count),
+    (df) =>
+      df.if(
+        hasCategory,
+        (df) =>
+          fillCountBufferCommand(df, gl, buffers.x, buffers.y, df.assertNotNull(buffers.category), buffers.count),
+        (df) => fillCountBufferCommand(df, gl, buffers.x, buffers.y, null, buffers.count),
+      ),
   );
   let discBlur = discBlurCommand(df, gl, inputs.pointSize);
   let gaussianBlur = gaussianBlurR20Command(df, gl, inputs.densityBandwidth);
-  let paintPoints = paintPointsCommand(df, gl);
-  let paintDensityMap = paintDensityMapCommand(df, gl);
+  let paintPoints = df.if(
+    hasContinuousColor,
+    (df) => paintContinuousPointsOverlayCommand(df, gl),
+    (df) => paintPointsCommand(df, gl),
+  );
+  let paintDensityMap = df.if(
+    hasContinuousColor,
+    (df) => paintDensityMapContinuousCommand(df, gl),
+    (df) => paintDensityMapCommand(df, gl),
+  );
   let paintContours = paintContoursCommand(df, gl);
   let gammaCorrection = gammaCorrectionCommand(df, gl);
   return df.derive(
@@ -320,17 +358,20 @@ function densityRenderCommand(
       gammaCorrection,
     ) =>
       (props) => {
+        const isContinuousColor = props.color != null;
         let categoryColors = props.categoryColors ?? defaultCategoryColors(props.categoryCount);
         let colorMatrix: number[] = [];
-        for (let i = 0; i < 4; i++) {
-          if (i < categoryColors.length) {
-            let { r, g, b } = parseColorNormalizedRgb(categoryColors[i]);
-            r = Math.pow(r, props.gamma);
-            g = Math.pow(g, props.gamma);
-            b = Math.pow(b, props.gamma);
-            colorMatrix = colorMatrix.concat([r, g, b, 1]);
-          } else {
-            colorMatrix = colorMatrix.concat([0.5, 0.5, 0.5, 1]);
+        if (!isContinuousColor) {
+          for (let i = 0; i < 4; i++) {
+            if (i < categoryColors.length) {
+              let { r, g, b } = parseColorNormalizedRgb(categoryColors[i]);
+              r = Math.pow(r, props.gamma);
+              g = Math.pow(g, props.gamma);
+              b = Math.pow(b, props.gamma);
+              colorMatrix = colorMatrix.concat([r, g, b, 1]);
+            } else {
+              colorMatrix = colorMatrix.concat([0.5, 0.5, 0.5, 1]);
+            }
           }
         }
 
@@ -382,17 +423,33 @@ function densityRenderCommand(
           }
           // Contours
           if (props.contoursAlpha > 0) {
-            for (let i = 0; i < categoryColors.length; i++) {
-              let channelMask: number[] = [0, 0, 0, 0];
-              channelMask[i] = 1;
+            if (isContinuousColor) {
+              // A single generic isoline on total density (channel 0), tinted with the
+              // inverse background color so it reads as an outline regardless of the
+              // underlying point colors. Unlike the categorical loop below, there's no
+              // per-category channel to draw a separate contour pass for.
+              let lineColor = colorScheme == "light" ? [0, 0, 0, 1] : [1, 1, 1, 1];
               paintContours(
                 tempFB1,
                 props.densityScaler,
                 props.densityQuantizationStep,
                 props.contoursAlpha,
-                channelMask,
-                colorMatrix.slice(i * 4, i * 4 + 4),
+                [1, 0, 0, 0],
+                lineColor,
               );
+            } else {
+              for (let i = 0; i < categoryColors.length; i++) {
+                let channelMask: number[] = [0, 0, 0, 0];
+                channelMask[i] = 1;
+                paintContours(
+                  tempFB1,
+                  props.densityScaler,
+                  props.densityQuantizationStep,
+                  props.contoursAlpha,
+                  channelMask,
+                  colorMatrix.slice(i * 4, i * 4 + 4),
+                );
+              }
             }
           }
         }

@@ -15,6 +15,10 @@ export interface EmbeddingViewConfig {
    * If not specified, point size is calculated based on density. */
   pointSize?: number | null;
 
+  /** Override the opacity of individual points (0-1), in both Points and Density modes.
+   * If not specified, defaults to 0.7. */
+  pointOpacity?: number | null;
+
   /** Generate labels automatically.
    * By default labels are generated automatically if the `labels` prop is not specified,
    * and a `text` column is specified in the Mosaic view,

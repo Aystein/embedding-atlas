@@ -5,18 +5,24 @@ import type { BindGroups } from "./bind_groups.js";
 import type { DownsampleResources } from "./downsample.js";
 import type { AuxiliaryResources, DataBuffers } from "./renderer.js";
 
-export function makeDrawPointsCommand(
+/** Shared implementation behind {@link makeDrawPointsCommand} and
+ *  {@link makeDrawPointsContinuousCommand}: the two differ only in which vertex shader
+ *  entry point they use (categorical `category_colors` lookup vs. direct per-point color
+ *  from the continuous-color buffer) - the fragment shader (`points_fs`), pipeline layout,
+ *  and render pass are identical. */
+function makeDrawPointsCommandImpl(
   df: Dataflow,
   device: Node<GPUDevice>,
   module: Node<GPUShaderModule>,
   bindGroups: BindGroups,
   dataBuffers: DataBuffers,
   auxiliaryResources: AuxiliaryResources,
+  vertexEntryPoint: string,
 ): Node<(encoder: GPUCommandEncoder) => void> {
   const pipeline = df.derive([device, module, bindGroups.layouts], (device, module, layouts) =>
     device.createRenderPipeline({
       layout: device.createPipelineLayout({ bindGroupLayouts: [layouts.group0, layouts.group1] }),
-      vertex: { entryPoint: "points_vs", module: module },
+      vertex: { entryPoint: vertexEntryPoint, module: module },
       fragment: {
         entryPoint: "points_fs",
         module: module,
@@ -62,19 +68,56 @@ export function makeDrawPointsCommand(
   );
 }
 
+export function makeDrawPointsCommand(
+  df: Dataflow,
+  device: Node<GPUDevice>,
+  module: Node<GPUShaderModule>,
+  bindGroups: BindGroups,
+  dataBuffers: DataBuffers,
+  auxiliaryResources: AuxiliaryResources,
+): Node<(encoder: GPUCommandEncoder) => void> {
+  return makeDrawPointsCommandImpl(df, device, module, bindGroups, dataBuffers, auxiliaryResources, "points_vs");
+}
+
+/** Continuous-color counterpart of {@link makeDrawPointsCommand}: reads per-point color
+ *  directly from the color buffer (`points_continuous_vs`) instead of `category_colors`. */
+export function makeDrawPointsContinuousCommand(
+  df: Dataflow,
+  device: Node<GPUDevice>,
+  module: Node<GPUShaderModule>,
+  bindGroups: BindGroups,
+  dataBuffers: DataBuffers,
+  auxiliaryResources: AuxiliaryResources,
+): Node<(encoder: GPUCommandEncoder) => void> {
+  return makeDrawPointsCommandImpl(
+    df,
+    device,
+    module,
+    bindGroups,
+    dataBuffers,
+    auxiliaryResources,
+    "points_continuous_vs",
+  );
+}
+
 /**
- * Draw points using an index buffer for downsampled rendering.
- * Uses points_downsampled_vs vertex shader that reads point indices from the index buffer.
- * Note: Uses group 2 for the vertex shader (read-only index buffer access).
- * Pipeline layout: group 0 (uniforms), group 1 (data buffers), group 2 (index buffer read).
+ * Shared implementation behind {@link makeDrawPointsDownsampledCommand} and
+ * {@link makeDrawPointsContinuousDownsampledCommand}, which differ only in the vertex
+ * shader entry point (see {@link makeDrawPointsCommandImpl}).
+ *
+ * Draws points using an index buffer for downsampled rendering, reading point indices
+ * from the index buffer. Note: uses group 2 for the vertex shader (read-only index
+ * buffer access). Pipeline layout: group 0 (uniforms), group 1 (data buffers), group 2
+ * (index buffer read).
  */
-export function makeDrawPointsDownsampledCommand(
+function makeDrawPointsDownsampledCommandImpl(
   df: Dataflow,
   device: Node<GPUDevice>,
   module: Node<GPUShaderModule>,
   bindGroups: BindGroups,
   downsampleResources: DownsampleResources,
   auxiliaryResources: AuxiliaryResources,
+  vertexEntryPoint: string,
 ): Node<(encoder: GPUCommandEncoder, count: number) => void> {
   const pipeline = df.derive(
     [device, module, bindGroups.layouts, downsampleResources.vertexBindGroupLayout],
@@ -83,7 +126,7 @@ export function makeDrawPointsDownsampledCommand(
         layout: device.createPipelineLayout({
           bindGroupLayouts: [layouts.group0, layouts.group1, group5Layout],
         }),
-        vertex: { entryPoint: "points_downsampled_vs", module: module },
+        vertex: { entryPoint: vertexEntryPoint, module: module },
         fragment: {
           entryPoint: "points_fs",
           module: module,
@@ -127,5 +170,44 @@ export function makeDrawPointsDownsampledCommand(
       }
       pass.end();
     },
+  );
+}
+
+export function makeDrawPointsDownsampledCommand(
+  df: Dataflow,
+  device: Node<GPUDevice>,
+  module: Node<GPUShaderModule>,
+  bindGroups: BindGroups,
+  downsampleResources: DownsampleResources,
+  auxiliaryResources: AuxiliaryResources,
+): Node<(encoder: GPUCommandEncoder, count: number) => void> {
+  return makeDrawPointsDownsampledCommandImpl(
+    df,
+    device,
+    module,
+    bindGroups,
+    downsampleResources,
+    auxiliaryResources,
+    "points_downsampled_vs",
+  );
+}
+
+/** Continuous-color counterpart of {@link makeDrawPointsDownsampledCommand}. */
+export function makeDrawPointsContinuousDownsampledCommand(
+  df: Dataflow,
+  device: Node<GPUDevice>,
+  module: Node<GPUShaderModule>,
+  bindGroups: BindGroups,
+  downsampleResources: DownsampleResources,
+  auxiliaryResources: AuxiliaryResources,
+): Node<(encoder: GPUCommandEncoder, count: number) => void> {
+  return makeDrawPointsDownsampledCommandImpl(
+    df,
+    device,
+    module,
+    bindGroups,
+    downsampleResources,
+    auxiliaryResources,
+    "points_continuous_downsampled_vs",
   );
 }
